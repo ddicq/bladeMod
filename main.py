@@ -23,6 +23,20 @@ DB_PATH = os.environ.get('DB_PATH', 'bladeMod.db')
 client = TelegramClient(StringSession(SESSION_STRING) if SESSION_STRING else 'bladeMod', api_id, api_hash)
 bot = telebot.TeleBot(token)
 
+
+@bot.message_handler(commands=['start'])
+def start_command(message):
+    """Приветствие для пользователей Bot API бота."""
+    bot.reply_to(
+        message,
+        "🗡 <b>bladeMod</b>\n\n"
+        "Бот уведомлений для вашего Telegram userbot.\n\n"
+        "Управление выполняется с подключённого личного аккаунта Telegram, "
+        "а не командами этому боту. Напишите <code>.help</code> "
+        "со своего подключённого аккаунта, чтобы увидеть список команд.",
+        parse_mode='HTML'
+    )
+
 conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 cursor = conn.cursor()
 cursor.execute('''CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, msg_id INTEGER, user_id INTEGER, chat_id INTEGER, text TEXT, date TEXT)''')
