@@ -439,15 +439,65 @@ def run_health_server():
     HTTPServer(('0.0.0.0', port), HealthHandler).serve_forever()
 
 
+def get_telegram_retry_after(error):
+    """Возвращает retry_after из ответа Telegram, если API ограничил запросы."""
+    result_json = getattr(error, 'result_json', None)
+    if isinstance(result_json, dict):
+        parameters = result_json.get('parameters') or {}
+        retry_after = parameters.get('retry_after')
+        if retry_after is not None:
+            try:
+                return max(1, int(retry_after))
+            except (TypeError, ValueError):
+                pass
+
+    # Резервный разбор текста ошибки для разных версий pyTelegramBotAPI.
+    import re
+    match = re.search(r'retry after (\d+)', str(error), re.IGNORECASE)
+    if match:
+        return max(1, int(match.group(1)))
+    return None
+
+
 def run_bot():
-    set_bot_description()
+    import time
+
+    # Описание — необязательная настройка. Не отправляем лишние запросы
+    # к Telegram API при каждом перезапуске сервиса.
+    if os.environ.get('UPDATE_BOT_DESCRIPTION', '').lower() in ('1', 'true', 'yes'):
+        set_bot_description()
+
+    retry_delay = 5
+    print("Bot API polling loop started")
+
     while True:
         try:
-            bot.polling(none_stop=True, timeout=30)
+            bot.polling(
+                none_stop=False,
+                interval=1,
+                timeout=30,
+                long_polling_timeout=20
+            )
+            retry_delay = 5
         except Exception as e:
-            print(f"Bot polling error: {e}")
-            import time
-            time.sleep(5)
+            telegram_retry_after = get_telegram_retry_after(e)
+
+            if telegram_retry_after is not None:
+                # Telegram сам сообщает, сколько секунд нужно подождать.
+                delay = telegram_retry_after + 1
+                retry_delay = 5
+                print(
+                    f"Bot polling rate limited by Telegram (429). "
+                    f"Retrying in {delay} seconds: {e}"
+                )
+            else:
+                delay = retry_delay
+                retry_delay = min(retry_delay * 2, 60)
+                print(
+                    f"Bot polling error. Retrying in {delay} seconds: {e}"
+                )
+
+            time.sleep(delay)
 
 
 
