@@ -1,5 +1,5 @@
 """
-bladeMod — Telegram userbot
+bladeMod — Telegram userbot + мультипользовательский savemod (Business)
 """
 
 import asyncio
@@ -14,6 +14,12 @@ from telethon.tl.types import PeerUser
 import telebot
 from threading import Thread
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import nest_asyncio
+import ui
+import business
+
+nest_asyncio.apply()
+
 api_id = int(os.environ['API_ID'])  # my.telegram.org
 api_hash = os.environ['API_HASH']  # my.telegram.org
 token = os.environ['BOT_TOKEN']  # токен бота (@BotFather)
@@ -22,20 +28,6 @@ DB_PATH = os.environ.get('DB_PATH', 'bladeMod.db')
 
 client = TelegramClient(StringSession(SESSION_STRING) if SESSION_STRING else 'bladeMod', api_id, api_hash)
 bot = telebot.TeleBot(token)
-
-
-@bot.message_handler(commands=['start'])
-def start_command(message):
-    """Приветствие для пользователей Bot API бота."""
-    bot.reply_to(
-        message,
-        "🗡 <b>bladeMod</b>\n\n"
-        "Бот уведомлений для вашего Telegram userbot.\n\n"
-        "Управление выполняется с подключённого личного аккаунта Telegram, "
-        "а не командами этому боту. Напишите <code>.help</code> "
-        "со своего подключённого аккаунта, чтобы увидеть список команд.",
-        parse_mode='HTML'
-    )
 
 conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 cursor = conn.cursor()
@@ -87,7 +79,7 @@ async def process_deleted_message(chat_id, user_id, msg_id):
             link = f"https://t.me/{username}"
         else:
             link = f"tg://user?id={user_id}"
-        message_text = f"🗑 Это сообщение было удалено\n\n<blockquote><a href=\"{link}\">{name}</a>\n{original_text}</blockquote>"
+        message_text = ui.card_deleted(ui.user_link(user_id, username, name), original_text)
         await send_bot_message(message_text)
     cursor.execute('DELETE FROM messages WHERE msg_id=? AND user_id=? AND chat_id=?', (msg_id, user_id, chat_id))
     conn.commit()
@@ -102,12 +94,13 @@ async def process_edited_message(event):
         old_text = row[0]
         new_text = event.message.text or event.message.message or ""
         if new_text != old_text:
-            username, name, user = await get_user_info(event.message.peer_id.user_id)
+            user_id = event.message.peer_id.user_id
+            username, name, user = await get_user_info(user_id)
             if username:
                 link = f"https://t.me/{username}"
             else:
                 link = f"tg://user?id={event.message.peer_id.user_id}"
-            message_text = f"🔏 <a href=\"{link}\">{name}</a> изменил сообщение.\n\nСтарый текст:\n<blockquote>{old_text}</blockquote>\nНовый текст:\n<blockquote>{new_text}</blockquote>"
+            message_text = ui.card_edited(ui.user_link(user_id, username, name), old_text, new_text)
             await send_bot_message(message_text)
             cursor.execute('UPDATE messages SET text=? WHERE msg_id=? AND user_id=? AND chat_id=?', (new_text, event.message.id, event.message.peer_id.user_id, event.message.chat_id))
             conn.commit()
@@ -129,7 +122,7 @@ async def raw_deleted_handler(event):
                                 link = f"https://t.me/{username}"
                             else:
                                 link = f"tg://user?id={user_id}"
-                            message_text = f"🗑 Это сообщение было удалено\n\n<blockquote><a href=\"{link}\">{name}</a>\n{text}</blockquote>"
+                            message_text = ui.card_deleted(ui.user_link(user_id, username, name), text)
                             await send_bot_message(message_text)
                         cursor.execute('DELETE FROM messages WHERE msg_id=? AND chat_id=?', (msg_id, chat_id))
                         conn.commit()
@@ -159,7 +152,7 @@ async def raw_edit_handler(event):
                                 link = f"https://t.me/{username}"
                             else:
                                 link = f"tg://user?id={user_id}"
-                            message_text = f"🔏 <a href=\"{link}\">{name}</a> изменил сообщение.\n\nСтарый текст:\n<blockquote>{old_text}</blockquote>\nНовый текст:\n<blockquote>{new_text}</blockquote>"
+                            message_text = ui.card_edited(ui.user_link(user_id, username, name), old_text, new_text)
                             await send_bot_message(message_text)
                             cursor.execute('UPDATE messages SET text=? WHERE msg_id=? AND chat_id=?', (new_text, msg.id, peer.user_id))
                             conn.commit()
@@ -329,40 +322,9 @@ async def info_handler(event):
 async def help_handler(event):
     if not await check_is_owner(event):
         return
-    
     args = event.message.text.split(' ', 1)
-    if len(args) > 1:
-        command = args[1].strip()
-        if command == 'type':
-            await event.edit('⚙️ Typer\n\n· .type — Анимация печати текста: .type [text]')
-        elif command == 'spam':
-            await event.edit('⚙️ Spam\n\n· .spam — Спам сообщений: .spam [кол-во] [текст или реплай]')
-        elif command == 'mute':
-            await event.edit('⚙️ Mute\n\n· .mute — Заглушить пользователя: .mute (в ответ на сообщение)\n· .unmute — Разглушить пользователя: .unmute (в ответ на сообщение)')
-        elif command == 'info':
-            await event.edit('⚙️ UserInfo\n\n· .info — Информация о пользователе: .info (в ответ на сообщение)')
-        else:
-            help_text = """<b>🗡 bladeMod — Команды</b>
-
-<blockquote>▫️ Help: ( .help ) — Справка
-▫️ Mute: ( .mute | .unmute ) — Помолчи
-▫️ Spam: (.spam ) — Спам
-▫️ Typer: ( .type ) — Набор текста
-▫️ UserInfo: ( .info )</blockquote>
-
-Справка по определенной команде: <code>.help [команда]</code>"""
-            await event.edit(help_text, parse_mode='HTML')
-    else:
-        help_text = """<b>🗡 bladeMod — Команды</b>
-
-<blockquote>▫️ Help: ( .help ) — Справка
-▫️ Mute: ( .mute | .unmute ) — Помолчи
-▫️ Spam: (.spam ) — Спам
-▫️ Typer: ( .type ) — Набор текста
-▫️ UserInfo: ( .info )</blockquote>
-
-Справка по определенной команде: <code>.help [команда]</code>"""
-        await event.edit(help_text, parse_mode='HTML')
+    command = args[1].strip().lstrip('.') if len(args) > 1 else ''
+    await event.edit(ui.HELP_CMD.get(command, ui.HELP_OWNER), parse_mode='HTML')
 
 
 @client.on(events.NewMessage(outgoing=True))
@@ -439,66 +401,16 @@ def run_health_server():
     HTTPServer(('0.0.0.0', port), HealthHandler).serve_forever()
 
 
-def get_telegram_retry_after(error):
-    """Возвращает retry_after из ответа Telegram, если API ограничил запросы."""
-    result_json = getattr(error, 'result_json', None)
-    if isinstance(result_json, dict):
-        parameters = result_json.get('parameters') or {}
-        retry_after = parameters.get('retry_after')
-        if retry_after is not None:
-            try:
-                return max(1, int(retry_after))
-            except (TypeError, ValueError):
-                pass
-
-    # Резервный разбор текста ошибки для разных версий pyTelegramBotAPI.
-    import re
-    match = re.search(r'retry after (\d+)', str(error), re.IGNORECASE)
-    if match:
-        return max(1, int(match.group(1)))
-    return None
-
-
 def run_bot():
     import time
-
-    # Описание — необязательная настройка. Не отправляем лишние запросы
-    # к Telegram API при каждом перезапуске сервиса.
-    if os.environ.get('UPDATE_BOT_DESCRIPTION', '').lower() in ('1', 'true', 'yes'):
-        set_bot_description()
-
-    retry_delay = 5
-    print("Bot API polling loop started")
-
+    set_bot_description()
+    business.setup(bot, DB_PATH, is_userbot_owner=lambda uid: uid == owner_id)
     while True:
         try:
-            bot.polling(
-                none_stop=False,
-                interval=1,
-                timeout=30,
-                long_polling_timeout=20
-            )
-            retry_delay = 5
+            bot.infinity_polling(timeout=20, long_polling_timeout=30, allowed_updates=business.ALLOWED_UPDATES)
         except Exception as e:
-            telegram_retry_after = get_telegram_retry_after(e)
-
-            if telegram_retry_after is not None:
-                # Telegram сам сообщает, сколько секунд нужно подождать.
-                delay = telegram_retry_after + 1
-                retry_delay = 5
-                print(
-                    f"Bot polling rate limited by Telegram (429). "
-                    f"Retrying in {delay} seconds: {e}"
-                )
-            else:
-                delay = retry_delay
-                retry_delay = min(retry_delay * 2, 60)
-                print(
-                    f"Bot polling error. Retrying in {delay} seconds: {e}"
-                )
-
-            time.sleep(delay)
-
+            print(f"Bot polling error: {e}")
+            time.sleep(10)
 
 
 async def main():
