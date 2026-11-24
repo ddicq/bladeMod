@@ -14,11 +14,9 @@ from telethon.tl.types import PeerUser
 import telebot
 from threading import Thread
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import nest_asyncio
 import ui
 import business
 
-nest_asyncio.apply()
 
 api_id = int(os.environ['API_ID'])  # my.telegram.org
 api_hash = os.environ['API_HASH']  # my.telegram.org

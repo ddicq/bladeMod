@@ -1,3 +1,2 @@
 telethon
 pyTelegramBotAPI
-nest_asyncio
