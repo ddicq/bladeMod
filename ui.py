@@ -5,7 +5,7 @@ from datetime import datetime, timezone, timedelta
 from html import escape
 
 TZ_OFFSET = int(os.environ.get('TZ_OFFSET', '3'))  # часовой пояс для времени в карточках (по умолчанию МСК)
-LINE = '┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈'
+LINE = '━━━━━━━━━━━━━━'
 
 MEDIA_ICONS = {
     'photo': '🖼 Фото',
@@ -17,6 +17,17 @@ MEDIA_ICONS = {
     'sticker': '🏷 Стикер',
     'animation': '🎬 GIF',
 }
+
+
+def table(rows):
+    """Таблица в моноширинном блоке: rows = [(название, значение), ...]"""
+    rows = [(escape(str(a)), escape(str(b))) for a, b in rows]
+    w1 = max(len(a) for a, _ in rows)
+    w2 = max(len(b) for _, b in rows)
+    top = '┌' + '─' * (w1 + 2) + '┬' + '─' * (w2 + 2) + '┐'
+    bottom = '└' + '─' * (w1 + 2) + '┴' + '─' * (w2 + 2) + '┘'
+    body_rows = [f'│ {a.ljust(w1)} │ {b.rjust(w2)} │' for a, b in rows]
+    return '<pre>' + '\n'.join([top] + body_rows + [bottom]) + '</pre>'
 
 
 def fmt_time(ts=None):
@@ -53,9 +64,11 @@ def card_deleted(user, text, kind='text', ts=None):
     )
 
 
-def card_edited(user, old_text, new_text, kind='text', ts=None):
+def card_edited(user, old_text, new_text, kind='text', ts=None, where=None):
+    place = f"{where}\n" if where else ""
     return (
         f"✏️ <b>Сообщение изменено</b>\n{LINE}\n"
+        f"{place}"
         f"👤 {user}\n"
         f"🕒 {fmt_time(ts)}\n\n"
         f"🔴 <b>Было</b>\n{body(old_text, kind)}\n"
