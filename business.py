@@ -1,14 +1,15 @@
 """
-bladeMod — savemod-бот для всех.
+bladeMod — savemod-бот для всех (только личные чаты).
 
-• Личные чаты и боты: человек подключает бота в Настройки → Аккаунт → Автоматизация чатов
-  (Telegram Business) — бот видит удалённые и изменённые сообщения выбранных чатов.
-• Группы и каналы: бот добавляется в чат (в канал — админом) — видит изменения
-  (удаления Telegram ботам в группах и каналах не присылает).
+Человек подключает бота в Настройки → Аккаунт → Автоматизация чатов (Telegram Business) —
+бот видит удалённые и изменённые сообщения выбранных личных чатов.
 Бот НЕ получает доступ к аккаунту, паролям или кодам входа.
+
+Доступ: раз в ACCESS_DAYS дней нужно выполнить задания спонсоров BotoHub.
 """
 
 import html
+import os
 import re
 import sqlite3
 import threading
@@ -16,6 +17,7 @@ import time
 
 from telebot import types
 
+import botohub
 import ui
 
 ALLOWED_UPDATES = [
@@ -25,21 +27,19 @@ ALLOWED_UPDATES = [
     'business_message',
     'edited_business_message',
     'deleted_business_messages',
-    'edited_message',
-    'channel_post',
-    'edited_channel_post',
-    'my_chat_member',
 ]
 
 MEDIA_TYPES = ['photo', 'video', 'document', 'audio', 'voice', 'video_note', 'sticker', 'animation']
 ALL_CONTENT = ['text'] + MEDIA_TYPES
 CACHE_DAYS = 7
+ACCESS_DAYS = int(os.environ.get('ACCESS_DAYS', '4'))  # раз в сколько дней нужно проходить задания BotoHub
+ADMIN_IDS = {int(x) for x in os.environ.get('ADMIN_IDS', '').replace(' ', '').split(',') if x.isdigit()}
 
 
 def setup(bot, db_path):
     db = sqlite3.connect(db_path, check_same_thread=False)
     lock = threading.Lock()
-    state = {'username': None, 'bot_id': None, 'inserts': 0, 'unknown': {}}
+    state = {'username': None, 'inserts': 0, 'lock_notice': {}}
 
     # ───────────── база ─────────────
     def q(sql, args=(), fetch=None):
@@ -57,16 +57,8 @@ def setup(bot, db_path):
         user_id INTEGER PRIMARY KEY, chat_id INTEGER,
         notify_deleted INTEGER DEFAULT 1, notify_edited INTEGER DEFAULT 1,
         deleted_count INTEGER DEFAULT 0, edited_count INTEGER DEFAULT 0,
-        joined INTEGER,
-        track_private INTEGER DEFAULT 1, track_bots INTEGER DEFAULT 0,
-        track_groups INTEGER DEFAULT 1, track_channels INTEGER DEFAULT 1)''')
-    for col, default in (('track_private', 1), ('track_bots', 0), ('track_groups', 1), ('track_channels', 1)):
-        try:
-            q(f'ALTER TABLE bm_users ADD COLUMN {col} INTEGER DEFAULT {default}')
-        except sqlite3.OperationalError:
-            pass
-    q('''CREATE TABLE IF NOT EXISTS bm_chats (
-        chat_id INTEGER PRIMARY KEY, owner_id INTEGER, type TEXT, title TEXT, active INTEGER DEFAULT 1)''')
+        joined INTEGER)''')
+    q('''CREATE TABLE IF NOT EXISTS bm_access (user_id INTEGER PRIMARY KEY, verified_until INTEGER)''')
     q('''CREATE TABLE IF NOT EXISTS bm_connections (
         connection_id TEXT PRIMARY KEY, user_id INTEGER, user_chat_id INTEGER, is_enabled INTEGER)''')
     for col in ('can_reply', 'can_delete'):
@@ -123,21 +115,11 @@ def setup(bot, db_path):
             print(f"Unknown business connection {conn_id}: {e}")
             return None
 
-    SETTING_COLS = {'del': 'notify_deleted', 'edit': 'notify_edited', 'priv': 'track_private',
-                    'bots': 'track_bots', 'grp': 'track_groups', 'chan': 'track_channels'}
+    SETTING_COLS = {'del': 'notify_deleted', 'edit': 'notify_edited'}
 
     def get_settings(user_id):
-        row = q('SELECT notify_deleted, notify_edited, track_private, track_bots, track_groups, track_channels '
-                'FROM bm_users WHERE user_id=?', (user_id,), 'one') or (1, 1, 1, 0, 1, 1)
+        row = q('SELECT notify_deleted, notify_edited FROM bm_users WHERE user_id=?', (user_id,), 'one') or (1, 1)
         return dict(zip(SETTING_COLS.keys(), row))
-
-    def bot_id():
-        if not state['bot_id']:
-            try:
-                state['bot_id'] = bot.get_me().id
-            except Exception as e:
-                print(f"get_me error: {e}")
-        return state['bot_id']
 
     def safe_send(chat_id, text, **kw):
         try:
@@ -172,6 +154,59 @@ def setup(bot, db_path):
             getattr(bot, f'send_{kind}')(chat_id, file_id)
         except Exception as e:
             print(f"Resend media error: {e}")
+
+    # ───────────── доступ: задания BotoHub раз в ACCESS_DAYS дней ─────────────
+    def access_until(user_id):
+        row = q('SELECT verified_until FROM bm_access WHERE user_id=?', (user_id,), 'one')
+        return row[0] if row else 0
+
+    def has_access(user_id):
+        return user_id in ADMIN_IDS or access_until(user_id) > time.time()
+
+    def grant(user_id, seconds):
+        q('INSERT OR REPLACE INTO bm_access VALUES (?, ?)', (user_id, int(time.time()) + seconds))
+
+    def lock_notice(user_id, chat_id):
+        """Раз в 12 часов напоминаем, что доступ закрыт (содержимое чатов при этом не показываем)."""
+        if time.time() - state['lock_notice'].get(user_id, 0) < 12 * 3600:
+            return
+        state['lock_notice'][user_id] = time.time()
+        safe_send(chat_id,
+                  f"🔒 <b>Доступ закрыт</b>\n{ui.LINE}\n"
+                  "Пока не выполнены задания спонсоров, я не слежу за твоими чатами. "
+                  "Открой /start и нажми «Проверить».")
+
+    def gate_text():
+        return (
+            f"🔒 <b>Нужно выполнить задания</b>\n{ui.LINE}\n"
+            f"Бот бесплатный, но раз в <b>{ACCESS_DAYS} дн.</b> нужно выполнить задания спонсоров: "
+            "подпишись и нажми «Проверить».\n\n"
+            "Доступ откроется сразу после проверки."
+        )
+
+    def gate_kb(tasks):
+        kb = types.InlineKeyboardMarkup()
+        for i, t in enumerate(tasks, 1):
+            kb.row(types.InlineKeyboardButton(f"{'✅' if t.get('completed') else '🎯'} Задание {i}", url=t['url']))
+        kb.row(btn('✅  Проверить', 'g:check', 'success'))
+        return kb
+
+    def ensure_access(uid, chat_id, call=None):
+        """True — доступ есть. Иначе показывает окно с заданиями BotoHub и возвращает False."""
+        if has_access(uid):
+            return True
+        status, tasks = botohub.check(uid)
+        if status == 'ok':
+            grant(uid, ACCESS_DAYS * 86400)
+            return True
+        if status == 'error':
+            grant(uid, 3600)  # BotoHub недоступен — не блокируем, перепроверим через час
+            return True
+        if call:
+            show(call, gate_text(), gate_kb(tasks))
+        else:
+            safe_send(chat_id, gate_text(), reply_markup=gate_kb(tasks))
+        return False
 
     # ───────────── интерфейс бота ─────────────
     def btn(text, data=None, style=None, **kw):
@@ -212,19 +247,15 @@ def setup(bot, db_path):
         s = get_settings(user_id)
         kb = types.InlineKeyboardMarkup()
         kb.row(tog('Удалённые', 'del', s['del']), tog('Изменённые', 'edit', s['edit']))
-        kb.row(tog('Личные чаты', 'priv', s['priv']), tog('Боты', 'bots', s['bots']))
-        kb.row(tog('Группы', 'grp', s['grp']), tog('Каналы', 'chan', s['chan']))
         kb.row(btn('❮ Назад', 'm:home'))
         return kb
 
     def settings_text():
         return (
             f"⚙️ <b>Настройки</b>\n{ui.LINE}\n"
-            "<b>Что присылать:</b> удалённые · изменённые\n"
-            "<b>Где следить:</b> личные чаты · боты · группы · каналы\n\n"
+            "<b>Что присылать:</b> удалённые · изменённые сообщения\n\n"
             "🟢 включено · 🔴 выключено\n\n"
-            "ℹ️ Личные чаты и боты — через «Автоматизацию чатов». Группы и каналы — добавь бота в чат "
-            "(в канал — админом): там Telegram присылает боту только изменения, без удалений."
+            "ℹ️ Бот следит только за личными чатами (с людьми), выбранными в «Автоматизации чатов»."
         )
 
     def is_connected(user_id):
@@ -235,8 +266,8 @@ def setup(bot, db_path):
         status = '🟢 подключён' if is_connected(user_id) else '⚪️ не подключён'
         return (
             f"🗡 <b>bladeMod</b> — твой бесплатный savemod\n{ui.LINE}\n"
-            "Я запоминаю сообщения и присылаю их сюда, если их <b>удалили</b> или <b>изменили</b>: "
-            "в личных чатах, группах и каналах.\n\n"
+            "Я запоминаю сообщения из твоих личных чатов и присылаю их сюда, "
+            "если собеседник <b>удалил</b> или <b>изменил</b> сообщение.\n\n"
             f"📡 Статус: <b>{status}</b>\n\n"
             "Выбери раздел 👇"
         )
@@ -250,8 +281,6 @@ def setup(bot, db_path):
             f"3️⃣ Вставь <code>@{bot_username()}</code> и выбери чаты\n"
             "4️⃣ Включи права: <b>отвечать</b> и <b>удалять</b> сообщения\n"
             "5️⃣ Нажми <b>Start</b> в этом боте, чтобы я мог писать тебе\n\n"
-            "👥 <b>Группы и каналы:</b> добавь бота в чат (в канал — админом). В группе отключи у бота "
-            "Group Privacy в @BotFather или дай админку, иначе я вижу не все сообщения.\n\n"
             "🆓 Premium не нужен — с мая 2026 это доступно всем. Нет пункта в настройках — обнови Telegram.\n"
             "🔒 Я не вижу пароль и коды входа — только чаты, которые ты сам выбрал."
         )
@@ -261,26 +290,26 @@ def setup(bot, db_path):
         dc, ec, joined = row if row else (0, 0, None)
         cached = q('''SELECT COUNT(*) FROM bm_messages WHERE connection_id IN
                       (SELECT connection_id FROM bm_connections WHERE user_id=?)''', (user_id,), 'one')[0]
-        chats = q('SELECT COUNT(*) FROM bm_chats WHERE owner_id=? AND active=1', (user_id,), 'one')[0]
-        cached += q("""SELECT COUNT(*) FROM bm_messages WHERE connection_id='chat' AND chat_id IN
-                       (SELECT chat_id FROM bm_chats WHERE owner_id=? AND active=1)""", (user_id,), 'one')[0]
+        left = max(0, access_until(user_id) - int(time.time()))
+        access = ('∞' if user_id in ADMIN_IDS else (f"{left // 86400} д {left % 86400 // 3600} ч" if left else 'закрыт'))
         since = ui.fmt_time(joined) if joined else '—'
         return (
             f"📊 <b>Статистика</b>\n{ui.LINE}\n"
             + ui.table([('Удалённых', dc), ('Изменённых', ec), ('В памяти', cached),
-                        ('Групп и каналов', chats), ('С нами с', since)])
+                        ('Доступ ещё', access), ('С нами с', since)])
         )
 
     def help_text():
         return (
             f"❓ <b>Помощь</b>\n{ui.LINE}\n"
-            "🗑 Собеседник удалил сообщение — пришлю текст и медиа <i>(личные чаты)</i>\n"
-            "✏️ Изменил сообщение — покажу «было / стало» <i>(личные чаты, группы, каналы)</i>\n"
-            "🤖 Сообщения ботов по умолчанию не отслеживаются — включи «Боты» в настройках\n"
+"🗑 Собеседник удалил сообщение — пришлю текст и медиа\n"
+            "✏️ Собеседник изменил сообщение — покажу «было / стало» (только текст, без форматирования)\n"
+            "👤 Слежу только за личными чатами с людьми, не за группами, каналами и ботами\n"
             "⌨️ Команды <code>.type</code>, <code>.spam</code>, <code>.mute</code>, <code>.info</code> "
             "работают прямо в твоих чатах\n"
             "⚙️ В настройках можно выключить любой тип уведомлений\n\n"
             "ℹ️ Сообщения хранятся 7 дней. То, что было до подключения, я не вижу.\n"
+            f"🔓 Раз в {ACCESS_DAYS} дн. нужно выполнить задания спонсоров — это бесплатно.\n"
             "⏱ Бот может писать от твоего имени только в чатах, где собеседник писал за последние 24 часа "
             "(правило Telegram).\n\n"
             "Команды бота: /start · /settings · /stats"
@@ -304,27 +333,56 @@ def setup(bot, db_path):
     @bot.message_handler(commands=['start', 'menu'], chat_types=['private'])
     def cmd_start(m):
         ensure_user(m.from_user.id, m.chat.id)
+        if not ensure_access(m.from_user.id, m.chat.id):
+            return
         safe_send(m.chat.id, home_text(m.from_user.id), reply_markup=main_kb())
 
     @bot.message_handler(commands=['help'], chat_types=['private'])
     def cmd_help(m):
+        if not ensure_access(m.from_user.id, m.chat.id):
+            return
         safe_send(m.chat.id, help_text(), reply_markup=back_kb())
 
     @bot.message_handler(commands=['stats'], chat_types=['private'])
     def cmd_stats(m):
         ensure_user(m.from_user.id, m.chat.id)
+        if not ensure_access(m.from_user.id, m.chat.id):
+            return
         safe_send(m.chat.id, stats_text(m.from_user.id), reply_markup=back_kb())
 
     @bot.message_handler(commands=['settings'], chat_types=['private'])
     def cmd_settings(m):
         ensure_user(m.from_user.id, m.chat.id)
+        if not ensure_access(m.from_user.id, m.chat.id):
+            return
         safe_send(m.chat.id, settings_text(), reply_markup=settings_kb(m.from_user.id))
 
-    @bot.callback_query_handler(func=lambda c: c.data and c.data[:2] in ('m:', 's:'))
+    @bot.callback_query_handler(func=lambda c: c.data and c.data[:2] in ('m:', 's:', 'g:'))
     def on_callback(c):
         uid = c.from_user.id
         ensure_user(uid, c.message.chat.id)
         d = c.data
+        if d == 'g:check':
+            status, tasks = botohub.check(uid)
+            if status == 'pending':
+                try:
+                    bot.edit_message_text(gate_text(), c.message.chat.id, c.message.message_id,
+                                          parse_mode='HTML', reply_markup=gate_kb(tasks))
+                except Exception as e:
+                    if 'not modified' not in str(e):
+                        print(f"Gate edit error: {e}")
+                try:
+                    bot.answer_callback_query(c.id, 'Выполни все задания и нажми «Проверить» ещё раз', show_alert=True)
+                except Exception:
+                    pass
+                return
+            seconds = 3600 if status == 'error' else ACCESS_DAYS * 86400
+            grant(uid, seconds)
+            until = ui.fmt_time(time.time() + seconds)
+            show(c, home_text(uid) + f"\n\n✅ Доступ открыт до <b>{until}</b>", main_kb())
+            return
+        if not ensure_access(uid, c.message.chat.id, c):
+            return
         if d == 'm:home':
             show(c, home_text(uid), main_kb())
         elif d == 'm:connect':
@@ -347,6 +405,8 @@ def setup(bot, db_path):
     def on_connection(c):
         user_id, chat_id, enabled = save_connection(c)
         if enabled:
+            if not ensure_access(user_id, chat_id):
+                return  # покажет окно с заданиями
             can_reply, can_delete = rights_of(c)
             mark = lambda v: '✔' if v else '✘'
             hint = '' if (can_reply and can_delete) else (
@@ -469,7 +529,9 @@ def setup(bot, db_path):
             return
         if m.from_user.id == owner_id:  # свои сообщения не сохраняем, но ловим команды
             mt = CMD_RE.match((m.text or '').strip())
-            if mt:
+            if mt and not has_access(owner_id):
+                lock_notice(owner_id, info[1])
+            elif mt:
                 threading.Thread(target=run_command, args=(m, info, mt.group(1).lower(), mt.group(2)),
                                  daemon=True).start()
             return
@@ -478,9 +540,10 @@ def setup(bot, db_path):
         if q('SELECT 1 FROM bm_muted WHERE owner_id=? AND user_id=?', (owner_id, m.from_user.id), 'one'):
             b_delete(m.business_connection_id, m.message_id)
             return  # заглушённый собеседник
-        s = get_settings(owner_id)
-        if not (s['bots'] if getattr(m.from_user, 'is_bot', False) else s['priv']):
-            return  # этот тип чатов выключен в настройках
+        if getattr(m.from_user, 'is_bot', False):
+            return  # сообщения ботов не отслеживаем
+        if not has_access(owner_id):
+            return lock_notice(owner_id, info[1])  # доступ закрыт — ничего не сохраняем
         kind, file_id = extract(m)
         sid, uname, name = sender_of(m)
         q('INSERT OR REPLACE INTO bm_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -496,9 +559,11 @@ def setup(bot, db_path):
         owner_id, chat_id, _ = info
         if not m.from_user or m.from_user.id != m.chat.id:
             return  # только сообщения собеседника: свои и сообщения бота (.type/.spam) игнорируем
+        if getattr(m.from_user, 'is_bot', False):
+            return  # сообщения ботов не отслеживаем
+        if not has_access(owner_id):
+            return lock_notice(owner_id, chat_id)
         s = get_settings(owner_id)
-        if not (s['bots'] if getattr(m.from_user, 'is_bot', False) else s['priv']):
-            return  # этот тип чатов выключен в настройках
         row = q('SELECT text, kind FROM bm_messages WHERE connection_id=? AND chat_id=? AND msg_id=?',
                 (m.business_connection_id, m.chat.id, m.message_id), 'one')
         new_text = m.text or m.caption or ''
@@ -517,6 +582,8 @@ def setup(bot, db_path):
         if not info:
             return
         owner_id, chat_id, _ = info
+        if not has_access(owner_id):
+            return lock_notice(owner_id, chat_id)
         notify = get_settings(owner_id)['del']
         for msg_id in d.message_ids:
             row = q('''SELECT sender_id, sender_username, sender_name, kind, text, file_id, date
@@ -532,92 +599,6 @@ def setup(bot, db_path):
                 q('UPDATE bm_users SET deleted_count = deleted_count + 1 WHERE user_id=?', (owner_id,))
             q('DELETE FROM bm_messages WHERE connection_id=? AND chat_id=? AND msg_id=?',
               (d.business_connection_id, d.chat.id, msg_id))
-
-    # ───────────── группы и каналы (бот добавлен в чат) ─────────────
-    GROUP_TYPES = ('group', 'supergroup')
-
-    def chat_owner(chat):
-        row = q('SELECT owner_id FROM bm_chats WHERE chat_id=? AND active=1', (chat.id,), 'one')
-        if row:
-            return row[0]
-        if time.time() - state['unknown'].get(chat.id, 0) < 600:
-            return None
-        state['unknown'][chat.id] = time.time()
-        try:  # база могла сброситься — владельцем считаем создателя чата
-            for a in bot.get_chat_administrators(chat.id):
-                if a.status == 'creator':
-                    q('INSERT OR REPLACE INTO bm_chats VALUES (?, ?, ?, ?, 1)',
-                      (chat.id, a.user.id, chat.type, chat.title or ''))
-                    return a.user.id
-        except Exception as e:
-            print(f"chat_owner error: {e}")
-        return None
-
-    @bot.my_chat_member_handler(func=lambda u: u.chat.type in ('group', 'supergroup', 'channel'))
-    def on_my_chat_member(u):
-        chat = u.chat
-        status = u.new_chat_member.status
-        if status in ('member', 'administrator'):
-            owner = u.from_user.id
-            q('INSERT OR REPLACE INTO bm_chats VALUES (?, ?, ?, ?, 1)', (chat.id, owner, chat.type, chat.title or ''))
-            row = q('SELECT chat_id FROM bm_users WHERE user_id=?', (owner,), 'one')
-            what = 'канал' if chat.type == 'channel' else 'группу'
-            tip = ("" if chat.type == 'channel' else
-                   "\n🔑 Дай боту админку или отключи Group Privacy в @BotFather — иначе я вижу не все сообщения.")
-            safe_send(row[0] if row else owner,
-                      f"📡 <b>Бот добавлен</b> в {what} «{html.escape(chat.title or '')}»\n{ui.LINE}\n"
-                      "Слежу за изменениями сообщений. Удаления в группах и каналах Telegram ботам не присылает."
-                      f"{tip}\n\n⚙️ Настройки — /settings")
-        elif status in ('left', 'kicked'):
-            q('UPDATE bm_chats SET active=0 WHERE chat_id=?', (chat.id,))
-
-    def track_chat_message(m):
-        chat = m.chat
-        is_channel = chat.type == 'channel'
-        owner = chat_owner(chat)
-        if not owner:
-            return
-        s = get_settings(owner)
-        if not (s['chan'] if is_channel else s['grp']):
-            return
-        u = m.from_user
-        if m.sender_chat:
-            sid, uname, name = m.sender_chat.id, m.sender_chat.username or '', m.sender_chat.title or ''
-        elif u:
-            if getattr(u, 'is_bot', False) and (u.id == bot_id() or not s['bots']):
-                return  # свои сообщения бота и чужие боты (если выключено) не отслеживаем
-            sid, uname, name = sender_of(m)
-        else:
-            sid, uname, name = chat.id, chat.username or '', chat.title or ''
-        kind, file_id = extract(m)
-        new_text = m.text or m.caption or ''
-        edit_date = getattr(m, 'edit_date', None)
-        row = q("SELECT text FROM bm_messages WHERE connection_id='chat' AND chat_id=? AND msg_id=?",
-                (chat.id, m.message_id), 'one')
-        if edit_date and row and not same_text(row[0], new_text) and s['edit']:
-            where = ('📢 ' if is_channel else '👥 ') + html.escape(chat.title or '')
-            target = (q('SELECT chat_id FROM bm_users WHERE user_id=?', (owner,), 'one') or (owner,))[0]
-            safe_send(target, ui.card_edited(ui.user_link(sid, uname, name), row[0], new_text, kind, edit_date, where))
-            q('UPDATE bm_users SET edited_count = edited_count + 1 WHERE user_id=?', (owner,))
-        q("INSERT OR REPLACE INTO bm_messages VALUES ('chat', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          (chat.id, m.message_id, sid, uname, name, kind, new_text, file_id, m.date or int(time.time())))
-        cleanup()
-
-    @bot.message_handler(func=lambda m: m.chat.type in GROUP_TYPES, content_types=ALL_CONTENT)
-    def on_group_message(m):
-        track_chat_message(m)
-
-    @bot.edited_message_handler(func=lambda m: m.chat.type in GROUP_TYPES, content_types=ALL_CONTENT)
-    def on_group_edit(m):
-        track_chat_message(m)
-
-    @bot.channel_post_handler(content_types=ALL_CONTENT)
-    def on_channel_post(m):
-        track_chat_message(m)
-
-    @bot.edited_channel_post_handler(content_types=ALL_CONTENT)
-    def on_channel_edit(m):
-        track_chat_message(m)
 
     # ───────────── меню команд ─────────────
     try:
