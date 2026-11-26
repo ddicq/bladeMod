@@ -18,6 +18,7 @@ import time
 from telebot import types
 
 import botohub
+import rich_api
 import ui
 
 ALLOWED_UPDATES = [
@@ -166,30 +167,184 @@ def setup(bot, db_path):
     def grant(user_id, seconds):
         q('INSERT OR REPLACE INTO bm_access VALUES (?, ?)', (user_id, int(time.time()) + seconds))
 
+    # ───────────── показ экранов: rich (новые кнопки) → запасной обычный вид ─────────────
+    rich = rich_api.RichClient(getattr(bot, 'token', ''))
+    B = ui.B
+
+    def btn(text, data=None, style=None, **kw):
+        """Inline-кнопка с цветом (Bot API 9.4: primary — синяя, success — зелёная, danger — красная)."""
+        if style:
+            try:
+                return types.InlineKeyboardButton(text, callback_data=data, style=style, **kw)
+            except TypeError:  # старая версия библиотеки — без цвета
+                pass
+        return types.InlineKeyboardButton(text, callback_data=data, **kw)
+
+    def kb_from(screen):
+        kb = types.InlineKeyboardMarkup()
+        for row in screen.rows:
+            buttons = []
+            for b in row:
+                if b.get('url'):
+                    buttons.append(types.InlineKeyboardButton(b['text'], url=b['url']))
+                elif b.get('copy'):
+                    try:
+                        buttons.append(btn(b['text'], None, b.get('style'),
+                                           copy_text=types.CopyTextButton(text=b['copy'])))
+                    except Exception as e:
+                        print(f"copy_text button error: {e}")
+                else:
+                    buttons.append(btn(b['text'], b['data'], b.get('style')))
+            if buttons:
+                kb.row(*buttons)
+        return kb
+
+    def send_screen(chat_id, screen):
+        if rich.send(chat_id, ui.render_rich(screen)):
+            return
+        safe_send(chat_id, ui.render_classic(screen), reply_markup=kb_from(screen))
+
+    def show_screen(call, screen, answer=True):
+        """Заменяет сообщение с кнопкой на новый экран (то же сообщение, без дублей)."""
+        chat, mid = call.message.chat.id, call.message.message_id
+        done = rich.edit(chat, mid, ui.render_rich(screen))
+        if not done:
+            try:
+                bot.edit_message_text(ui.render_classic(screen), chat, mid, parse_mode='HTML',
+                                      reply_markup=kb_from(screen), disable_web_page_preview=True)
+                done = True
+            except Exception as e:
+                if 'not modified' in str(e):
+                    done = True
+                else:
+                    print(f"Edit screen error: {e}")
+        if not done:  # не получилось отредактировать — заменяем сообщение новым
+            try:
+                bot.delete_message(chat, mid)
+            except Exception:
+                pass
+            send_screen(chat, screen)
+        if answer:
+            try:
+                bot.answer_callback_query(call.id)
+            except Exception:
+                pass
+
+    # ───────────── экраны (у каждого сообщения свои кнопки) ─────────────
+    def is_connected(user_id):
+        return bool(q('SELECT 1 FROM bm_connections WHERE user_id=? AND is_enabled=1', (user_id,), 'one'))
+
+    def home_screen(user_id, extra=None):
+        connected = is_connected(user_id)
+        lines = ["✦ Я запоминаю сообщения из твоих личных чатов и присылаю их сюда, "
+                 "если собеседник <b>удалил</b> или <b>изменил</b> сообщение."]
+        lines.append("🟢 <b>Подключён</b> — слежу за выбранными чатами" if connected else
+                     "⚪️ <b>Не подключён</b> — подключи бота в «Автоматизации чатов»")
+        if extra:
+            lines.append(extra)
+        rows = []
+        if not connected:  # когда уже подключён — кнопки «Подключить» нет
+            rows.append([B('🔌  Подключить бота', 'm:connect', style='primary')])
+        rows.append([B('⚙️ Настройки', 'm:settings'), B('📊 Статистика', 'm:stats')])
+        rows.append([B('⌨️ Команды', 'm:cmds', style='success'), B('💬 Помощь', 'm:help')])
+        return ui.Screen('🗡 bladeMod · твой бесплатный savemod', lines, rows=rows)
+
+    def connect_screen():
+        uname = '@' + bot_username()
+        lines = [
+            "❶ Открой <b>Настройки</b> Telegram\n"
+            "❷ <b>Аккаунт</b> → <b>Автоматизация чатов</b>\n"
+            "     <i>(или Telegram для бизнеса → Чат-боты)</i>\n"
+            f"❸ Вставь <code>{uname}</code> и выбери чаты\n"
+            "❹ Включи права: <b>отвечать</b> и <b>удалять</b> сообщения\n"
+            "❺ Нажми <b>Start</b> в этом боте, чтобы я мог писать тебе",
+            "🆓 Premium не нужен — с мая 2026 это доступно всем. Нет пункта в настройках — обнови Telegram.",
+            "🔒 Я не вижу пароль и коды входа — только чаты, которые ты сам выбрал.",
+        ]
+        return ui.Screen('🔌 Как подключить', lines, rows=[
+            [B('📋  Скопировать ' + uname, style='primary', copy=uname)],
+            [B('❮ В меню', 'm:home')],
+        ])
+
+    def stats_screen(user_id):
+        row = q('SELECT deleted_count, edited_count, joined FROM bm_users WHERE user_id=?', (user_id,), 'one')
+        dc, ec, joined = row if row else (0, 0, None)
+        cached = q('''SELECT COUNT(*) FROM bm_messages WHERE connection_id IN
+                      (SELECT connection_id FROM bm_connections WHERE user_id=?)''', (user_id,), 'one')[0]
+        left = max(0, access_until(user_id) - int(time.time()))
+        access = '∞' if user_id in ADMIN_IDS else (f"{left // 86400} д {left % 86400 // 3600} ч" if left else 'закрыт')
+        since = ui.fmt_time(joined) if joined else '—'
+        return ui.Screen('📊 Статистика', table=[
+            ('🗑 Удалённых', dc), ('✏️ Изменённых', ec), ('💾 В памяти', cached),
+            ('🔓 Доступ ещё', access), ('📅 С нами с', since)],
+            rows=[[B('⚙️ Настройки', 's:open')], [B('❮ В меню', 'm:home')]])
+
+    def help_screen():
+        lines = [
+            "🗑 Собеседник удалил сообщение — пришлю текст и медиа\n"
+            "✏️ Собеседник изменил сообщение — покажу «было / стало» (только текст, без форматирования)\n"
+            "👤 Слежу только за личными чатами с людьми — не за группами, каналами и ботами",
+            "ℹ️ Сообщения хранятся 7 дней. То, что было до подключения, я не вижу.",
+            f"🔓 Раз в {ACCESS_DAYS} дн. нужно выполнить задания спонсоров — это бесплатно.",
+            "⏱ Писать от твоего имени бот может только в чатах, где собеседник писал за последние 24 часа "
+            "(правило Telegram).",
+        ]
+        return ui.Screen('💬 Помощь', lines, rows=[[B('⌨️ Команды', 'm:cmds', style='success')],
+                                                  [B('❮ В меню', 'm:home')]])
+
+    def cmds_screen():
+        return ui.Screen('⌨️ Команды в чатах', ["Пиши прямо в любом подключённом чате:"],
+                         table=[('.mute / .unmute', 'заглушить / вернуть'), ('.spam N текст', 'повтор до 20'),
+                                ('.type текст', 'печать по буквам'), ('.info', 'профиль (реплаем)'),
+                                ('.help', 'эта справка')],
+                         table_right=False,
+                         note="Для <code>.mute</code> нужно право «удалять сообщения».",
+                         rows=[[B('❮ В меню', 'm:home')]])
+
+    def settings_screen(user_id):
+        s = get_settings(user_id)
+
+        def tog(label, key):
+            on = s[key]
+            return B(('🟢 ' if on else '🔴 ') + label, 's:' + key, style='success' if on else 'danger')
+
+        return ui.Screen('⚙️ Настройки', [
+            "Что присылать — нажми, чтобы включить или выключить.",
+            "ℹ️ Бот следит только за личными чатами с людьми, выбранными в «Автоматизации чатов»."],
+            rows=[[tog('Удалённые', 'del'), tog('Изменённые', 'edit')], [B('❮ В меню', 'm:home')]])
+
+    def gate_screen(tasks):
+        rows = [[B(f"{'✅' if t.get('completed') else '🎯'} Задание {i}", url=t['url'])]
+                for i, t in enumerate(tasks, 1)]
+        rows.append([B('✅  Проверить', 'g:check', style='success')])
+        return ui.Screen('🔒 Нужно выполнить задания', [
+            f"Бот бесплатный, но раз в <b>{ACCESS_DAYS} дн.</b> нужно выполнить задания спонсоров: "
+            "подпишись и нажми «Проверить».",
+            "Доступ откроется сразу после проверки."], rows=rows)
+
+    def welcome_screen(can_reply, can_delete):
+        mark = lambda v: '✔' if v else '✘'
+        lines = ["✦ Теперь я слежу за выбранными чатами и сохраняю удалённые и изменённые сообщения собеседников."]
+        if not (can_reply and can_delete):
+            lines.append("⚠️ Включи недостающие права: Настройки → Аккаунт → Автоматизация чатов.")
+        return ui.Screen('✅ bladeMod подключён', lines, table=[
+            ('Отвечать от имени', mark(can_reply)), ('Удалять сообщения', mark(can_delete))],
+            rows=[[B('⌨️ Команды', 'm:cmds', style='success'), B('⚙️ Настройки', 's:open')]])
+
+    def card_kb(username):
+        row = [B('🗑 Скрыть', 'x:del')]
+        if username:
+            row.append(B('👤 Профиль', url=f'https://t.me/{username}'))
+        return kb_from(ui.Screen('', rows=[row]))
+
     def lock_notice(user_id, chat_id):
         """Раз в 12 часов напоминаем, что доступ закрыт (содержимое чатов при этом не показываем)."""
         if time.time() - state['lock_notice'].get(user_id, 0) < 12 * 3600:
             return
         state['lock_notice'][user_id] = time.time()
-        safe_send(chat_id,
-                  f"🔒 <b>Доступ закрыт</b>\n{ui.LINE}\n"
-                  "Пока не выполнены задания спонсоров, я не слежу за твоими чатами. "
-                  "Открой /start и нажми «Проверить».")
-
-    def gate_text():
-        return (
-            f"🔒 <b>Нужно выполнить задания</b>\n{ui.LINE}\n"
-            f"Бот бесплатный, но раз в <b>{ACCESS_DAYS} дн.</b> нужно выполнить задания спонсоров: "
-            "подпишись и нажми «Проверить».\n\n"
-            "Доступ откроется сразу после проверки."
-        )
-
-    def gate_kb(tasks):
-        kb = types.InlineKeyboardMarkup()
-        for i, t in enumerate(tasks, 1):
-            kb.row(types.InlineKeyboardButton(f"{'✅' if t.get('completed') else '🎯'} Задание {i}", url=t['url']))
-        kb.row(btn('✅  Проверить', 'g:check', 'success'))
-        return kb
+        send_screen(chat_id, ui.Screen('🔒 Доступ закрыт', [
+            "Пока не выполнены задания спонсоров, я не слежу за твоими чатами."],
+            rows=[[B('🔓  Открыть задания', 'g:open', style='primary')]]))
 
     def ensure_access(uid, chat_id, call=None):
         """True — доступ есть. Иначе показывает окно с заданиями BotoHub и возвращает False."""
@@ -203,202 +358,82 @@ def setup(bot, db_path):
             grant(uid, 3600)  # BotoHub недоступен — не блокируем, перепроверим через час
             return True
         if call:
-            show(call, gate_text(), gate_kb(tasks))
+            show_screen(call, gate_screen(tasks))
         else:
-            safe_send(chat_id, gate_text(), reply_markup=gate_kb(tasks))
+            send_screen(chat_id, gate_screen(tasks))
         return False
 
-    # ───────────── интерфейс бота ─────────────
-    def btn(text, data=None, style=None, **kw):
-        """Кнопка с цветом (Bot API 9.4: primary — синяя, success — зелёная, danger — красная)."""
-        if style:
-            try:
-                return types.InlineKeyboardButton(text, callback_data=data, style=style, **kw)
-            except TypeError:  # старая версия библиотеки — без цвета
-                pass
-        return types.InlineKeyboardButton(text, callback_data=data, **kw)
-
-    def main_kb():
-        kb = types.InlineKeyboardMarkup()
-        kb.row(btn('🔌  Подключить бота', 'm:connect', 'primary'))
-        kb.row(btn('⚙️ Настройки', 'm:settings'), btn('📊 Статистика', 'm:stats'))
-        kb.row(btn('⌨️ Команды', 'm:cmds', 'success'), btn('💬 Помощь', 'm:help'))
-        return kb
-
-    def back_kb():
-        kb = types.InlineKeyboardMarkup()
-        kb.row(btn('❮ Назад', 'm:home'))
-        return kb
-
-    def connect_kb():
-        kb = types.InlineKeyboardMarkup()
-        try:
-            kb.row(btn('📋  Скопировать @' + bot_username(), None, 'primary',
-                       copy_text=types.CopyTextButton(text='@' + bot_username())))
-        except Exception as e:
-            print(f"copy_text button error: {e}")
-        kb.row(btn('❮ Назад', 'm:home'))
-        return kb
-
-    def tog(label, key, on):
-        return btn(('🟢 ' if on else '🔴 ') + label, 's:' + key, 'success' if on else 'danger')
-
-    def settings_kb(user_id):
-        s = get_settings(user_id)
-        kb = types.InlineKeyboardMarkup()
-        kb.row(tog('Удалённые', 'del', s['del']), tog('Изменённые', 'edit', s['edit']))
-        kb.row(btn('❮ Назад', 'm:home'))
-        return kb
-
-    def settings_text():
-        return (
-            f"⚙️ <b>Настройки</b>\n{ui.LINE}\n"
-            "<b>Что присылать:</b> удалённые · изменённые сообщения\n\n"
-            "🟢 включено · 🔴 выключено\n\n"
-            "ℹ️ Бот следит только за личными чатами (с людьми), выбранными в «Автоматизации чатов»."
-        )
-
-    def is_connected(user_id):
-        row = q('SELECT 1 FROM bm_connections WHERE user_id=? AND is_enabled=1', (user_id,), 'one')
-        return bool(row)
-
-    def home_text(user_id):
-        status = '🟢 подключён' if is_connected(user_id) else '⚪️ не подключён'
-        return (
-            f"🗡 <b>bladeMod</b> — твой бесплатный savemod\n{ui.LINE}\n"
-            "Я запоминаю сообщения из твоих личных чатов и присылаю их сюда, "
-            "если собеседник <b>удалил</b> или <b>изменил</b> сообщение.\n\n"
-            f"📡 Статус: <b>{status}</b>\n\n"
-            "Выбери раздел 👇"
-        )
-
-    def connect_text():
-        return (
-            f"🔌 <b>Как подключить</b>\n{ui.LINE}\n"
-            "1️⃣ Открой <b>Настройки</b> Telegram\n"
-            "2️⃣ <b>Аккаунт</b> → <b>Автоматизация чатов</b>\n"
-            "    <i>(или Telegram для бизнеса → Чат-боты)</i>\n"
-            f"3️⃣ Вставь <code>@{bot_username()}</code> и выбери чаты\n"
-            "4️⃣ Включи права: <b>отвечать</b> и <b>удалять</b> сообщения\n"
-            "5️⃣ Нажми <b>Start</b> в этом боте, чтобы я мог писать тебе\n\n"
-            "🆓 Premium не нужен — с мая 2026 это доступно всем. Нет пункта в настройках — обнови Telegram.\n"
-            "🔒 Я не вижу пароль и коды входа — только чаты, которые ты сам выбрал."
-        )
-
-    def stats_text(user_id):
-        row = q('SELECT deleted_count, edited_count, joined FROM bm_users WHERE user_id=?', (user_id,), 'one')
-        dc, ec, joined = row if row else (0, 0, None)
-        cached = q('''SELECT COUNT(*) FROM bm_messages WHERE connection_id IN
-                      (SELECT connection_id FROM bm_connections WHERE user_id=?)''', (user_id,), 'one')[0]
-        left = max(0, access_until(user_id) - int(time.time()))
-        access = ('∞' if user_id in ADMIN_IDS else (f"{left // 86400} д {left % 86400 // 3600} ч" if left else 'закрыт'))
-        since = ui.fmt_time(joined) if joined else '—'
-        return (
-            f"📊 <b>Статистика</b>\n{ui.LINE}\n"
-            + ui.table([('Удалённых', dc), ('Изменённых', ec), ('В памяти', cached),
-                        ('Доступ ещё', access), ('С нами с', since)])
-        )
-
-    def help_text():
-        return (
-            f"❓ <b>Помощь</b>\n{ui.LINE}\n"
-"🗑 Собеседник удалил сообщение — пришлю текст и медиа\n"
-            "✏️ Собеседник изменил сообщение — покажу «было / стало» (только текст, без форматирования)\n"
-            "👤 Слежу только за личными чатами с людьми, не за группами, каналами и ботами\n"
-            "⌨️ Команды <code>.type</code>, <code>.spam</code>, <code>.mute</code>, <code>.info</code> "
-            "работают прямо в твоих чатах\n"
-            "⚙️ В настройках можно выключить любой тип уведомлений\n\n"
-            "ℹ️ Сообщения хранятся 7 дней. То, что было до подключения, я не вижу.\n"
-            f"🔓 Раз в {ACCESS_DAYS} дн. нужно выполнить задания спонсоров — это бесплатно.\n"
-            "⏱ Бот может писать от твоего имени только в чатах, где собеседник писал за последние 24 часа "
-            "(правило Telegram).\n\n"
-            "Команды бота: /start · /settings · /stats"
-        )
-
-    def cmds_text():
-        return ui.HELP_OWNER + "\n\n💡 Пиши команды в любом подключённом чате. Для <code>.mute</code> нужно право «удалять сообщения»."
-
-    def show(call, text, kb):
-        try:
-            bot.edit_message_text(text, call.message.chat.id, call.message.message_id,
-                                  parse_mode='HTML', reply_markup=kb, disable_web_page_preview=True)
-        except Exception as e:
-            if 'not modified' not in str(e):
-                print(f"Edit menu error: {e}")
-        try:
-            bot.answer_callback_query(call.id)
-        except Exception:
-            pass
-
+    # ───────────── команды и кнопки бота ─────────────
     @bot.message_handler(commands=['start', 'menu'], chat_types=['private'])
     def cmd_start(m):
         ensure_user(m.from_user.id, m.chat.id)
-        if not ensure_access(m.from_user.id, m.chat.id):
-            return
-        safe_send(m.chat.id, home_text(m.from_user.id), reply_markup=main_kb())
+        if ensure_access(m.from_user.id, m.chat.id):
+            send_screen(m.chat.id, home_screen(m.from_user.id))
 
     @bot.message_handler(commands=['help'], chat_types=['private'])
     def cmd_help(m):
-        if not ensure_access(m.from_user.id, m.chat.id):
-            return
-        safe_send(m.chat.id, help_text(), reply_markup=back_kb())
+        if ensure_access(m.from_user.id, m.chat.id):
+            send_screen(m.chat.id, help_screen())
 
     @bot.message_handler(commands=['stats'], chat_types=['private'])
     def cmd_stats(m):
         ensure_user(m.from_user.id, m.chat.id)
-        if not ensure_access(m.from_user.id, m.chat.id):
-            return
-        safe_send(m.chat.id, stats_text(m.from_user.id), reply_markup=back_kb())
+        if ensure_access(m.from_user.id, m.chat.id):
+            send_screen(m.chat.id, stats_screen(m.from_user.id))
 
     @bot.message_handler(commands=['settings'], chat_types=['private'])
     def cmd_settings(m):
         ensure_user(m.from_user.id, m.chat.id)
-        if not ensure_access(m.from_user.id, m.chat.id):
-            return
-        safe_send(m.chat.id, settings_text(), reply_markup=settings_kb(m.from_user.id))
+        if ensure_access(m.from_user.id, m.chat.id):
+            send_screen(m.chat.id, settings_screen(m.from_user.id))
 
-    @bot.callback_query_handler(func=lambda c: c.data and c.data[:2] in ('m:', 's:', 'g:'))
+    @bot.callback_query_handler(func=lambda c: c.data and c.data[:2] in ('m:', 's:', 'g:', 'x:'))
     def on_callback(c):
         uid = c.from_user.id
-        ensure_user(uid, c.message.chat.id)
         d = c.data
+        if d == 'x:del':  # «Скрыть» — убирает это уведомление из чата с ботом
+            try:
+                bot.delete_message(c.message.chat.id, c.message.message_id)
+            except Exception as e:
+                print(f"Hide error: {e}")
+            try:
+                bot.answer_callback_query(c.id)
+            except Exception:
+                pass
+            return
+        ensure_user(uid, c.message.chat.id)
         if d == 'g:check':
             status, tasks = botohub.check(uid)
             if status == 'pending':
+                show_screen(c, gate_screen(tasks), answer=False)
                 try:
-                    bot.edit_message_text(gate_text(), c.message.chat.id, c.message.message_id,
-                                          parse_mode='HTML', reply_markup=gate_kb(tasks))
-                except Exception as e:
-                    if 'not modified' not in str(e):
-                        print(f"Gate edit error: {e}")
-                try:
-                    bot.answer_callback_query(c.id, 'Выполни все задания и нажми «Проверить» ещё раз', show_alert=True)
+                    bot.answer_callback_query(c.id, 'Выполни все задания и нажми «Проверить» ещё раз',
+                                              show_alert=True)
                 except Exception:
                     pass
                 return
             seconds = 3600 if status == 'error' else ACCESS_DAYS * 86400
             grant(uid, seconds)
-            until = ui.fmt_time(time.time() + seconds)
-            show(c, home_text(uid) + f"\n\n✅ Доступ открыт до <b>{until}</b>", main_kb())
+            show_screen(c, home_screen(uid, f"✅ Доступ открыт до <b>{ui.fmt_time(time.time() + seconds)}</b>"))
             return
         if not ensure_access(uid, c.message.chat.id, c):
             return
-        if d == 'm:home':
-            show(c, home_text(uid), main_kb())
+        if d in ('m:home', 'g:open'):
+            show_screen(c, home_screen(uid))
         elif d == 'm:connect':
-            show(c, connect_text(), connect_kb())
+            show_screen(c, connect_screen())
         elif d == 'm:cmds':
-            show(c, cmds_text(), back_kb())
+            show_screen(c, cmds_screen())
         elif d == 'm:stats':
-            show(c, stats_text(uid), back_kb())
+            show_screen(c, stats_screen(uid))
         elif d == 'm:help':
-            show(c, help_text(), back_kb())
-        elif d == 'm:settings':
-            show(c, settings_text(), settings_kb(uid))
+            show_screen(c, help_screen())
+        elif d in ('m:settings', 's:open'):
+            show_screen(c, settings_screen(uid))
         elif d[2:] in SETTING_COLS:
             col = SETTING_COLS[d[2:]]
             q(f'UPDATE bm_users SET {col} = 1 - {col} WHERE user_id=?', (uid,))
-            show(c, settings_text(), settings_kb(uid))
+            show_screen(c, settings_screen(uid))
 
     # ───────────── Business-события ─────────────
     @bot.business_connection_handler(func=lambda c: True)
@@ -408,17 +443,7 @@ def setup(bot, db_path):
             if not ensure_access(user_id, chat_id):
                 return  # покажет окно с заданиями
             can_reply, can_delete = rights_of(c)
-            mark = lambda v: '✔' if v else '✘'
-            hint = '' if (can_reply and can_delete) else (
-                "\n\n⚠️ Включи недостающие права: Настройки → Аккаунт → Автоматизация чатов.")
-            safe_send(chat_id,
-                      f"✅ <b>bladeMod подключён!</b>\n{ui.LINE}\n"
-                      "Теперь я слежу за выбранными чатами и сохраняю удалённые и изменённые сообщения "
-                      "собеседников.\n\n"
-                      "🔐 <b>Права бота</b>\n"
-                      + ui.table([('Отвечать от имени', mark(can_reply)), ('Удалять сообщения', mark(can_delete))])
-                      + f"{hint}\n\n⌨️ Команды — кнопка ниже",
-                      reply_markup=main_kb())
+            send_screen(chat_id, welcome_screen(can_reply, can_delete))
         else:
             safe_send(chat_id, "🔌 <b>bladeMod отключён.</b>\nПодключить снова — Настройки → Аккаунт → Автоматизация чатов.")
 
@@ -570,7 +595,8 @@ def setup(bot, db_path):
         kind, file_id = extract(m)
         sid, uname, name = sender_of(m)
         if row and not same_text(row[0], new_text) and s['edit']:
-            safe_send(chat_id, ui.card_edited(ui.user_link(sid, uname, name), row[0], new_text, kind, m.edit_date))
+            safe_send(chat_id, ui.card_edited(ui.user_link(sid, uname, name), row[0], new_text, kind, m.edit_date),
+                      reply_markup=card_kb(uname))
             q('UPDATE bm_users SET edited_count = edited_count + 1 WHERE user_id=?', (owner_id,))
         q('INSERT OR REPLACE INTO bm_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           (m.business_connection_id, m.chat.id, m.message_id, sid, uname, name, kind, new_text, file_id,
@@ -593,7 +619,8 @@ def setup(bot, db_path):
                 continue
             sid, uname, name, kind, text, file_id, ts = row
             if notify:
-                safe_send(chat_id, ui.card_deleted(ui.user_link(sid, uname, name), text, kind, ts))
+                safe_send(chat_id, ui.card_deleted(ui.user_link(sid, uname, name), text, kind, ts),
+                          reply_markup=card_kb(uname))
                 if file_id:
                     resend_media(chat_id, kind, file_id)
                 q('UPDATE bm_users SET deleted_count = deleted_count + 1 WHERE user_id=?', (owner_id,))
