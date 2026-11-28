@@ -77,20 +77,35 @@ def card_edited(user, old_text, new_text, kind='text', ts=None, where=None):
     )
 
 
+def card_saved(user, caption, kind='text', ts=None):
+    return (
+        f"📥 <b>Сохранено</b>\n{LINE}\n"
+        f"👤 {user}\n"
+        f"🕒 {fmt_time(ts)}\n\n"
+        f"{body(caption, kind)}"
+    )
+
+
 HELP_OWNER = f"""🗡 <b>bladeMod</b> · команды
 {LINE}
-🔕 <code>.mute</code> / <code>.unmute</code> — заглушить / вернуть голос <i>(реплаем)</i>
-💣 <code>.spam</code> <i>[кол-во] [текст]</i> — спам
+🔕 <code>.mute</code> / <code>.unmute</code> — заглушить / вернуть голос собеседнику
+💣 <code>.spam</code> <i>[кол-во до 100] [текст]</i> — спам
 ⌨️ <code>.type</code> <i>[текст]</i> — анимация печати
-🕵️ <code>.info</code> — данные о пользователе <i>(реплаем)</i>
+🕵️ <code>.info</code> — данные собеседника
+🎭 <code>.clone</code> — скопировать профиль собеседника
+↩️ <code>.backclone</code> — вернуть свой профиль
+{LINE}
+📥 Ответь любым сообщением на одноразовое/временное фото или видео — бот пришлёт его тебе в личку
 {LINE}
 ℹ️ <code>.help [команда]</code> — подробнее о команде"""
 
 HELP_CMD = {
     'type': "⌨️ <b>Typer</b>\n\n<code>.type [текст]</code> — печатает текст по буквам с анимацией",
-    'spam': "💣 <b>Spam</b>\n\n<code>.spam [кол-во] [текст]</code> — повторяет текст (или сообщение, на которое ответил), максимум 20",
-    'mute': "🔕 <b>Mute</b>\n\n<code>.mute</code> — заглушить пользователя <i>(реплаем)</i>\n<code>.unmute</code> — вернуть голос <i>(реплаем)</i>",
-    'info': "🕵️ <b>UserInfo</b>\n\n<code>.info</code> — ID, username и имя пользователя <i>(реплаем)</i>",
+    'spam': "💣 <b>Spam</b>\n\n<code>.spam [кол-во] [текст]</code> — повторяет текст (или сообщение, на которое ответил), максимум 100",
+    'mute': "🔕 <b>Mute</b>\n\n<code>.mute</code> — заглушить собеседника этого чата\n<code>.unmute</code> — вернуть голос\nОтвечать на сообщение не нужно",
+    'info': "🕵️ <b>UserInfo</b>\n\n<code>.info</code> — ID, username и имя собеседника (или автора сообщения, если ответил на него)",
+    'clone': "🎭 <b>Clone</b>\n\n<code>.clone</code> — копирует имя, био и фото собеседника в твой профиль. Прежний профиль сохраняется",
+    'backclone': "↩️ <b>BackClone</b>\n\n<code>.backclone</code> — возвращает твой прежний профиль, сохранённый перед <code>.clone</code>",
 }
 
 
